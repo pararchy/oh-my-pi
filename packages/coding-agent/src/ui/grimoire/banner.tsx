@@ -42,6 +42,8 @@ export function GrimoireBanner(props: {
 					pr = seg.look;
 					break;
 				case "pi":
+					if (facts.focusedAgentId) right.push(seg.look);
+					break;
 				case "status":
 					break;
 				default: right.push(seg.look);

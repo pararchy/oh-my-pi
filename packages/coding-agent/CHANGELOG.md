@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In Para’s pinned Grimoire layout, the composer no longer repeats the model, path, and usage shown in the header. Other extension status rows remain below the composer.
+
 ## [19.4.0] - 2026-11-30
 
 ### Breaking Changes

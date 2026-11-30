@@ -65,6 +65,7 @@ import type { DockModels, StatusLineView } from "../types";
 
 const isSpiritBanner = (key: string) => key === SPIRIT_BANNER_WIDGET;
 const isDockWidget = (key: string) => key !== SPIRIT_BANNER_WIDGET;
+const GRIMOIRE_STATUS_PLACEMENT = { bar: "none", gap: false, autocomplete: false } as const;
 
 /** Fullscreen transcript scroll actions and the scroll each asks for. */
 const TRANSCRIPT_SCROLL_KEYS: readonly (readonly [Keybinding, TranscriptScroll])[] = [
@@ -317,9 +318,13 @@ export class AppFrame {
 			this.composer.setSlots({});
 			return;
 		}
-		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
+		// Grimoire paints the configured facts in its pinned header. Keep only the
+		// independent extension rows in the dock, regardless of the composer shape.
+		const placement = this.#grimoire
+			? () => GRIMOIRE_STATUS_PLACEMENT
+			: computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
 		const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement });
-		this.composer.setStatus(line.chrome.composerStatus);
+		this.composer.setStatus(this.#grimoire ? undefined : line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
 		const click = (action: ComposerBarAction) => (live ? { click: action } : undefined);

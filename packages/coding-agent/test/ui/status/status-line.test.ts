@@ -16,6 +16,8 @@ import { createStatusLine, StatusLine } from "../../../src/ui/status/status-line
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
+import { createModeTerminal } from "../../helpers/mode-terminal";
+import { withEnv } from "../../helpers/Ucodingagen4";
 import { stagedSuite } from "./corpus-suite";
 import { corpusStatusFacts } from "./fixture";
 
@@ -116,6 +118,42 @@ test("the brand hides the profile when its segment opts out", () => {
 			dispose();
 		}
 	});
+});
+
+test.each(["pi", "box"])("Grimoire shows status facts once with the %s composer", async shape => {
+	ensureTheme();
+	const term = await withEnv({ PARA_OMP_LAYOUT: "top" }, () => createModeTerminal({ columns: 132 }));
+	try {
+		const facts: StatusFacts = {
+			...corpusStatusFacts(),
+			cwd: "/grimoire-work",
+			focusedAgentId: "CobaltWorker",
+			hooks: ["Indexer ready"],
+			hooksKeyed: new Map([["para-launch-profile", "Profile: Workshop"]]),
+		};
+		term.frame.setShape(shape);
+		term.frame.setStatusLine(
+			{
+				facts: () => facts,
+				settings: () => ({ preset: "custom", leftSegments: ["pi", "model", "path"], rightSegments: ["context_pct"] }),
+			},
+			null,
+		);
+		await term.start();
+		await term.waitFor(rows => rows.some(row => row.includes("Indexer ready")));
+		const rows = term.screen();
+		const path = rows.findIndex(row => row.includes("/grimoire-work"));
+		expect(path).toBe(0);
+		expect(rows[path + 1]).toStartWith("Profile: Workshop");
+		expect(rows.filter(row => row.includes("/grimoire-work"))).toHaveLength(1);
+		expect(rows.filter(row => row.includes("Opus"))).toHaveLength(1);
+		expect(rows.filter(row => row.includes("25.0%"))).toHaveLength(1);
+		expect(rows.filter(row => row.includes("CobaltWorker"))).toHaveLength(1);
+		expect(rows.at(-1)).toContain("Indexer ready");
+	} finally {
+		await term.frame.shell.stop();
+		term.dispose();
+	}
 });
 
 stagedSuite("composer/status-line", corpusCase => {
