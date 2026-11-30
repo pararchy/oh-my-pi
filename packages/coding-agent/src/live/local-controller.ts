@@ -1,5 +1,5 @@
 /**
- * Local speech recognition and Kokoro playback around the session's configured
+ * Local speech recognition and Phonon playback around the session's configured
  * reasoning model (which may be remote). Only finalized STT segments become
  * prompts; previews remain volatile. A finalized utterance during work aborts
  * the in-flight turn and becomes a fresh turn — the voice equivalent of Esc
@@ -10,13 +10,14 @@ import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentSession } from "../session/agent-session";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import { toError } from "@oh-my-pi/pi-utils";
-import type { LivePhase } from "@oh-my-pi/pi-tui/apps/live-visualizer";
+import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { DEFAULT_STT_MODEL_KEY, resolveSttModelSpec, type SttModelKey } from "../stt/models";
 import { isSttModelCached, downloadSttModel } from "../stt/downloader";
 import { sttClient, type SttStreamHandle } from "../stt/asr-client";
 import { cfgSttLanguage } from "../stt/settings";
+import { rmsLevel } from "../stt/wav";
 import { isTtsModelCached, downloadTtsModel } from "../tts/downloader";
 import { resolveLocalSpeechModelId, Vocalizer } from "../tts/vocalizer";
 import { TTS_LOCAL_VOICE_VALUES } from "../tts/models";
@@ -54,21 +55,6 @@ const SILENCE_HALLUCINATIONS: Record<string, true> = {
 
 
 const VOICE_MODE_NOTE = `This conversation runs over a live voice channel: the user's words arrive as speech-to-text (transcription quirks expected) and your replies are spoken aloud by text-to-speech. Answer briefly and conversationally in plain spoken sentences — no markdown, lists, code blocks, or tables unless the user explicitly asks for them; offer to put detail in the text chat instead. Do not mention this note or the voice system.`;
-
-function clampLevel(level: number): number {
-	if (!Number.isFinite(level) || level <= 0) return 0;
-	return Math.min(1, level);
-}
-
-function microphoneLevel(samples: Float32Array): number {
-	if (samples.length === 0) return 0;
-	let sumSquares = 0;
-	for (let index = 0; index < samples.length; index += 1) {
-		const sample = samples[index] ?? 0;
-		sumSquares += sample * sample;
-	}
-	return clampLevel(Math.sqrt(sumSquares / samples.length));
-}
 
 /** The slice of {@link Vocalizer} the controller drives once speaking starts. */
 export type LiveSpeechSink = Pick<
@@ -398,7 +384,7 @@ export class LocalLiveSessionController {
 
 	#handleMicrophoneAudio(samples: Float32Array): void {
 		if (this.#stopped || this.#muted || !this.#stream || samples.length === 0) return;
-		const level = microphoneLevel(samples);
+		const level = rmsLevel(samples);
 		const speaking = this.#vocalizer?.isSpeaking() ?? false;
 		if (speaking) this.#speakReleaseAt = Date.now() + ECHO_RELEASE_MS;
 		this.#emitLevels(level, speaking ? 0.4 : 0);
@@ -456,7 +442,8 @@ export class LocalLiveSessionController {
 	/** Stable callback: IPC consumes emitted frames synchronously. */
 	readonly #pushRecognizedAudio = (audio: Float32Array): void => {
 		if (this.#stopped || this.#muted || !this.#stream) return;
-		if (this.#inputGate.active && microphoneLevel(audio) >= this.#micThreshold) {
+		const level = rmsLevel(audio);
+		if (this.#inputGate.active && level >= this.#micThreshold) {
 			this.#awaitingFinal = true;
 			this.#clearSubmitTimer();
 		}
@@ -464,7 +451,6 @@ export class LocalLiveSessionController {
 		// Peak admitted level for the in-progress utterance window. The peak is
 		// re-zeroed once an utterance is submitted/dropped; partial text counts
 		// as in-progress so stale loudness can't rescue quiet audio later.
-		const level = microphoneLevel(audio);
 		if (level > this.#utterancePeak) this.#utterancePeak = level;
 	};
 
@@ -630,6 +616,9 @@ export class LocalLiveSessionController {
 				if (!this.#speechInterrupted && event.assistantMessageEvent.type === "text_delta") {
 					this.#vocalizer?.pushDelta(event.assistantMessageEvent.delta);
 				}
+				break;
+			case "agent_pause":
+				if (event.yielded) this.#vocalizer?.flush();
 				break;
 			case "agent_end":
 				this.#vocalizer?.flush();

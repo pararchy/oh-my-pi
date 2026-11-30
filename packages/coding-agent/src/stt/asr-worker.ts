@@ -2,14 +2,13 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
 	ProgressInfo,
 } from "../subprocess/transformers-types";
 import {
-	errorMessage,
 	errorText,
 	loadTransformersRuntime,
 	MemoizedRuntime,
@@ -39,6 +38,7 @@ import {
 	type SherpaOnlineStream,
 	type SherpaRuntime,
 	type SherpaVad,
+	type SherpaVadConfig,
 } from "./sherpa-runtime";
 
 const ASR_TASK = "automatic-speech-recognition";
@@ -55,10 +55,20 @@ const HF_RESOLVE_BASE = "https://huggingface.co";
 // Coalesce download progress so streaming a multi-hundred-MB model file doesn't
 // flood the IPC channel with one event per chunk.
 const PROGRESS_EMIT_BYTES = 4_000_000;
-// Silero VAD v5 model weights, fetched raw from the snakers4/silero-vad repo
-// (the HuggingFace mirror is gated). The upstream file path is unversioned, so
-// the digest below is verified after every download — a changed upstream file
-// fails loudly instead of silently loading different weights.
+// Silero VAD (MIT, ~2 MB) splits live audio into utterances for the non-streaming models.
+const SILERO_VAD_REPO = "istupakov/silero-vad-onnx";
+const SILERO_VAD_FILE = "silero_vad.onnx";
+// Speech probability gate, 0.5 s of silence ends an utterance, and utterances
+// stay within the ~30 s the transducers and Whisper windows are trained on.
+const SILERO_VAD_SETTINGS = {
+	threshold: 0.5,
+	minSilenceDuration: 0.5,
+	minSpeechDuration: 0.25,
+	windowSize: 512,
+	maxSpeechDuration: 20,
+} as const;
+// Grimoire's speaker activity detector uses pinned Silero v5 weights. It
+// tracks raw mic input separately from the upstream transcription endpointer.
 const VAD_MODEL_FILENAME = "silero_vad.onnx";
 const VAD_MODEL_URL = `https://raw.githubusercontent.com/snakers4/silero-vad/v5.0/files/${VAD_MODEL_FILENAME}`;
 const VAD_MODEL_SHA256 = "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396";
@@ -179,6 +189,14 @@ async function loadPipelineWithDeviceFallback(
 				fallbackDevice,
 				error: errorMessage(error),
 			});
+			transport.send({
+				type: "device_fallback",
+				id: requestId,
+				modelKey,
+				device,
+				fallbackDevice,
+				error: errorMessage(error),
+			});
 		}
 	}
 	throw new Error("No stt model devices configured");
@@ -237,8 +255,8 @@ async function downloadSherpaFile(
 /**
  * Stream a model file into the cache, writing to a `.part` sidecar and renaming
  * on completion so an interrupted fetch never reads as cached. Emits coalesced
- * progress for the aggregating client; when `sha256` is given the renamed file
- * is verified and deleted on mismatch.
+ * progress for the aggregating client; when `sha256` is given the sidecar
+ * must pass verification before it is published to the cache.
  */
 async function downloadModelFile(
 	url: string,
@@ -284,22 +302,32 @@ async function downloadModelFile(
 	} finally {
 		await handle.close();
 	}
-	await fs.rename(part, dest);
-	if (!sha256) return;
-	const digest = createHash("sha256")
-		.update(await fs.readFile(dest))
-		.digest("hex");
-	if (digest !== sha256) {
-		await fs.unlink(dest).catch(() => {});
-		throw new Error(`Downloaded ${filename} failed sha256 verification (${digest})`);
+	if (sha256) {
+		const digest = createHash("sha256").update(await fs.readFile(part)).digest("hex");
+		if (digest !== sha256) {
+			await fs.unlink(part).catch(() => {});
+			throw new Error(`Downloaded ${filename} failed sha256 verification (${digest})`);
+		}
 	}
+	await fs.rename(part, dest);
 }
 
 /**
- * Ensure the pinned Silero VAD model is present in the cache. The `.part`
- * rename guarantees a full file came through {@link downloadModelFile}, whose
- * sha256 verification covers integrity; a wrong-size leftover is re-fetched.
+ * Ensure the pinned Silero model is present and share the fetch between calls.
+ * A failed fetch can be retried; concurrent requests never share a writer.
  */
+let activityVadModel: Promise<string> | undefined;
+function ensureActivityVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
+	if (!activityVadModel) {
+		const pending = ensureVadModelFile(modelKey, transport, requestId);
+		pending.catch(() => {
+			if (activityVadModel === pending) activityVadModel = undefined;
+		});
+		activityVadModel = pending;
+	}
+	return activityVadModel;
+}
+
 async function ensureVadModelFile(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
 	const dir = path.join(getTinyModelsCacheDir(), "snakers4/silero-vad");
 	await fs.mkdir(dir, { recursive: true });
@@ -329,16 +357,8 @@ async function ensureVadModelFile(modelKey: SttModelKey, transport: SttTransport
  */
 async function createVad(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<SherpaVad> {
 	const [runtime, modelPath] = await Promise.all([
-		sherpaRuntime.load(() =>
-			loadSherpaRuntime(phase =>
-				transport.send({
-					type: "progress",
-					id: requestId,
-					event: { modelKey, status: phase, name: `${SHERPA_PACKAGE}@${SHERPA_VERSION}` },
-				}),
-			),
-		),
-		ensureVadModelFile(modelKey, transport, requestId),
+		loadSherpa(modelKey, transport, requestId),
+		ensureActivityVadModel(modelKey, transport, requestId),
 	]);
 	return new runtime.Vad(
 		{
@@ -374,25 +394,51 @@ async function ensureSherpaModelFiles(
 	const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
 	for (const role in spec.files) {
 		const key = role as keyof typeof spec.files;
-		const filename = spec.files[key];
-		const dest = path.join(dir, filename);
-		const present = await fs
-			.stat(dest)
-			.then(stats => stats.size > 0)
-			.catch(() => false);
-		if (!present) await downloadSherpaFile(spec.repo, filename, dest, modelKey, transport, requestId);
-		resolved[key] = dest;
+		resolved[key] = await ensureHubFile(spec.repo, dir, spec.files[key], modelKey, transport, requestId);
+	}
+	for (const filename of spec.externalData) {
+		await ensureHubFile(spec.repo, dir, filename, modelKey, transport, requestId);
 	}
 	return resolved;
 }
 
-async function loadSherpaModel(
-	spec: SherpaSttModelSpec,
+/** Cache path of one Hub file in `dir`, downloading it first when missing or empty. */
+async function ensureHubFile(
+	repo: string,
+	dir: string,
+	filename: string,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<LoadedModel> {
-	const runtime = await sherpaRuntime.load(() =>
+): Promise<string> {
+	const dest = path.join(dir, filename);
+	const present = await fs
+		.stat(dest)
+		.then(stats => stats.size > 0)
+		.catch(() => false);
+	if (!present) await downloadSherpaFile(repo, filename, dest, modelKey, transport, requestId);
+	return dest;
+}
+
+// One VAD fetch per process: the model prefetch and a session start may both ask
+// for it, and two concurrent downloads would share one `.part` file.
+let vadModel: Promise<string> | undefined;
+function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
+	if (!vadModel) {
+		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
+		const pending = fs
+			.mkdir(dir, { recursive: true })
+			.then(() => ensureHubFile(SILERO_VAD_REPO, dir, SILERO_VAD_FILE, modelKey, transport, requestId));
+		pending.catch(() => {
+			if (vadModel === pending) vadModel = undefined;
+		});
+		vadModel = pending;
+	}
+	return vadModel;
+}
+
+function loadSherpa(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<SherpaRuntime> {
+	return sherpaRuntime.load(() =>
 		loadSherpaRuntime(phase =>
 			transport.send({
 				type: "progress",
@@ -401,6 +447,40 @@ async function loadSherpaModel(
 			}),
 		),
 	);
+}
+
+/** Whether a model decodes whole utterances and so needs the VAD endpointer for live sessions. */
+function needsEndpointer(spec: SttModel): boolean {
+	return !(spec.engine === "sherpa" && spec.mode === "online");
+}
+
+/** A Silero-VAD-driven endpointer for one live session (the detector holds per-stream state). */
+async function createEndpointer(
+	modelKey: SttModelKey,
+	transport: SttTransport,
+	requestId: string,
+): Promise<StreamEndpointer> {
+	const [runtime, model] = await Promise.all([
+		loadSherpa(modelKey, transport, requestId),
+		ensureVadModel(modelKey, transport, requestId),
+	]);
+	const config: SherpaVadConfig = {
+		sileroVad: { model, ...SILERO_VAD_SETTINGS },
+		sampleRate: ASR_SAMPLE_RATE,
+		numThreads: 1,
+		provider: "cpu",
+		debug: 0,
+	};
+	return new StreamEndpointer(new runtime.Vad(config, VAD_BUFFER_SECONDS));
+}
+
+async function loadSherpaModel(
+	spec: SherpaSttModelSpec,
+	modelKey: SttModelKey,
+	transport: SttTransport,
+	requestId: string,
+): Promise<LoadedModel> {
+	const runtime = await loadSherpa(modelKey, transport, requestId);
 	const files = await ensureSherpaModelFiles(spec, modelKey, transport, requestId);
 	const startedAt = performance.now();
 	const numThreads = Math.max(1, Math.min(4, os.availableParallelism()));
@@ -440,12 +520,15 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
-	const loading =
+	const loading = Promise.all([
 		spec.engine === "sherpa"
 			? loadSherpaModel(spec, modelKey, transport, requestId)
-			: loadTransformersModel(spec, modelKey, transport, requestId);
+			: loadTransformersModel(spec, modelKey, transport, requestId),
+		// Prefetch the live-session VAD with the model so the first recording never waits on it.
+		needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId),
+	]);
 	const loaded = loading.then(
-		model => {
+		([model]) => {
 			transport.send({
 				type: "progress",
 				id: requestId,
@@ -521,7 +604,8 @@ async function handleBatchRequest(
 			return;
 		}
 		if (request.type === "vad_prepare") {
-			await createVad(request.modelKey, transport, request.id);
+			const vad = await createVad(request.modelKey, transport, request.id);
+			vad.clear();
 			transport.send({ type: "vad_ready", id: request.id });
 			return;
 		}
@@ -540,8 +624,9 @@ interface StreamingSession {
 	spec: SttModel;
 	language: string | undefined;
 	model: Promise<LoadedModel>;
-	endpointer: StreamEndpointer;
-	/** Online models consume each incoming chunk once, retaining one native stream. */
+	/** VAD endpointer for utterance models; native-online models endpoint themselves. */
+	endpointer: Promise<StreamEndpointer> | undefined;
+	/** Captured audio not yet consumed by the online stream or the endpointer. */
 	audioQueue: Float32Array[];
 	onlineStream?: SherpaOnlineStream;
 	lastPartial: string;
@@ -555,16 +640,14 @@ interface StreamingSession {
 	pumping: boolean;
 	cancelled: boolean;
 	ended: boolean;
-	/** Neural speech detector backing `speech_activity` events when enabled. */
-	speechDetection: "energy" | "silero";
-	/** Resolves once the detector is ready; `null` when disabled or load failed. */
-	vad: Promise<SherpaVad | null>;
-	/** Incoming audio queued for the detector until it finishes loading. */
-	vadAudio: Float32Array[];
-	/** Last reported detector state; emitted only on transitions. */
-	vadActive: boolean;
-	/** Set when Stop arrives while detector audio may still be queued. */
-	vadFlush: boolean;
+	/** The endpointer released its trailing utterance after Stop. */
+	flushed: boolean;
+	/** Speaker activity follows the ungated mic, not the recognizer's input. */
+	activity?: {
+		vad?: SherpaVad;
+		queued: Float32Array[];
+		active: boolean;
+	};
 }
 
 const sessions = new Map<string, StreamingSession>();
@@ -578,24 +661,21 @@ function startStreamingSession(
 		transport.send({ type: "error", id: request.id, error: `Unknown stt model: ${request.modelKey}` });
 		return;
 	}
+	// Defer loading until the session is registered; filter download callbacks too.
+	const sessionTransport: SttTransport = {
+		...transport,
+		send: message => {
+			if (!session.cancelled) transport.send(message);
+		},
+	};
 	const session: StreamingSession = {
 		id: request.id,
 		spec,
 		language: request.language,
-		// Defer loading until the session is registered; filter download callbacks too.
-		model: Promise.resolve().then(() =>
-			loadModel(
-				request.modelKey,
-				{
-					...transport,
-					send: message => {
-						if (!session.cancelled) transport.send(message);
-					},
-				},
-				request.id,
-			),
-		),
-		endpointer: new StreamEndpointer(),
+		model: Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id)),
+		endpointer: needsEndpointer(spec)
+			? Promise.resolve().then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
+			: undefined,
 		audioQueue: [],
 		lastPartial: "",
 		segmentQueue: [],
@@ -605,83 +685,91 @@ function startStreamingSession(
 		pumping: false,
 		cancelled: false,
 		ended: false,
-		speechDetection: request.speechDetection === "silero" ? "silero" : "energy",
-		vad: Promise.resolve(null),
-		vadAudio: [],
-		vadActive: false,
-		vadFlush: false,
+		flushed: false,
 	};
-	if (session.speechDetection === "silero") {
-		const report = (detector: "silero" | "energy"): void => {
-			if (sessions.get(request.id) === session && !session.cancelled) {
-				transport.send({ type: "detector", id: request.id, detector });
-			}
-		};
-		session.vad = createVad(request.modelKey, transport, request.id)
-			.then(vad => {
-				report("silero");
-				return vad;
-			})
-			.catch(error => {
-				// Detection degrades to energy rather than failing the session.
-				sendLog(transport, "warn", "stt: neural speech detector unavailable", {
-					error: errorMessage(error),
-				});
-				report("energy");
-				return null;
-			});
-	}
 	sessions.set(request.id, session);
+	if (request.speechDetection === "silero") {
+		const activity = { queued: [], active: false } satisfies NonNullable<StreamingSession["activity"]>;
+		session.activity = activity;
+		void startActivityDetector(session, sessionTransport, request.modelKey, activity);
+	}
 	// Observe load failures even if no audio arrives (or startup is cancelled).
 	void pumpSession(session, transport);
 }
 
-/**
- * Feed queued audio to the neural detector and report speech-state transitions.
- * Detector internals stay on the worker thread; only `active` edges cross IPC.
- */
-async function drainVad(session: StreamingSession, transport: SttTransport): Promise<void> {
-	if (session.speechDetection !== "silero") {
-		session.vadAudio.length = 0;
-		return;
-	}
-	const vad = await session.vad;
-	if (!vad) {
-		// Detector failed to load: stop queuing audio for it.
-		session.speechDetection = "energy";
-		session.vadAudio.length = 0;
-		return;
-	}
-	if (session.vadAudio.length === 0 && !session.vadFlush) return;
-	for (const audio of session.vadAudio) vad.acceptWaveform(audio);
-	session.vadAudio.length = 0;
-	// Honor a pending flush after feeding queued audio so an open speech run
-	// closes promptly when the stream stops.
-	if (session.vadFlush) {
-		session.vadFlush = false;
-		vad.flush();
-	}
-	// Drop finalized speech runs; only the open/closed state matters upstream.
-	while (!vad.isEmpty()) vad.pop();
-	const active = vad.isDetected();
-	if (active !== session.vadActive) {
-		session.vadActive = active;
-		transport.send({ type: "speech_activity", id: session.id, active });
+async function startActivityDetector(
+	session: StreamingSession,
+	transport: SttTransport,
+	modelKey: SttModelKey,
+	activity: NonNullable<StreamingSession["activity"]>,
+): Promise<void> {
+	try {
+		const vad = await createVad(modelKey, transport, session.id);
+		if (session.activity !== activity) {
+			vad.clear();
+			return;
+		}
+		activity.vad = vad;
+		transport.send({ type: "detector", id: session.id, detector: "silero" });
+		for (const audio of activity.queued) feedActivity(session, transport, audio);
+		activity.queued.length = 0;
+	} catch (error) {
+		if (session.activity !== activity) return;
+		fallbackActivity(session, transport, error);
 	}
 }
 
-/** Emit the closing speech-state edge when a session ends mid-utterance. */
-function emitSpeechEnd(session: StreamingSession, transport: SttTransport): void {
-	if (!session.vadActive) return;
-	session.vadActive = false;
-	transport.send({ type: "speech_activity", id: session.id, active: false });
+/** Detector inference is independent of the serialized ASR decode queue. */
+function feedActivity(session: StreamingSession, transport: SttTransport, audio: Float32Array): void {
+	const activity = session.activity;
+	if (!activity) return;
+	const vad = activity.vad;
+	if (!vad) {
+		activity.queued.push(audio);
+		return;
+	}
+	try {
+		vad.acceptWaveform(audio);
+		while (!vad.isEmpty()) vad.pop();
+		const active = vad.isDetected();
+		if (active === activity.active) return;
+		activity.active = active;
+		transport.send({ type: "speech_activity", id: session.id, active });
+	} catch (error) {
+		fallbackActivity(session, transport, error);
+	}
+}
+
+function fallbackActivity(session: StreamingSession, transport: SttTransport, error: unknown): void {
+	closeActivity(session, transport);
+	sendLog(transport, "warn", "stt: neural speech detector unavailable", { error: errorMessage(error) });
+	transport.send({ type: "detector", id: session.id, detector: "energy" });
+}
+
+/** Close the speech edge before the terminal message unregisters the client stream. */
+function closeActivity(session: StreamingSession, transport: SttTransport): void {
+	const activity = session.activity;
+	if (!activity) return;
+	session.activity = undefined;
+	activity.queued.length = 0;
+	activity.vad?.clear();
+	if (activity.active) transport.send({ type: "speech_activity", id: session.id, active: false });
 }
 
 function ingestStreamEvents(session: StreamingSession, events: EndpointerEvent[]): void {
 	for (const event of events) {
-		if (event.kind === "segment") session.segmentQueue.push(event.audio);
-		else session.pendingPartial = event.audio;
+		if (event.kind === "segment") {
+			session.pendingPartial = null;
+			session.segmentQueue.push(event.audio);
+		} else {
+			session.pendingPartial = event.audio;
+		}
 	}
+}
+
+function ingestQueuedAudio(session: StreamingSession, endpointer: StreamEndpointer): void {
+	for (const audio of session.audioQueue) ingestStreamEvents(session, endpointer.push(audio));
+	session.audioQueue.length = 0;
 }
 
 function commitOnlineSegment(session: StreamingSession, transport: SttTransport, text: string): void {
@@ -718,8 +806,6 @@ async function pumpOnlineSession(
 	transport: SttTransport,
 	recognizer: SherpaOnlineRecognizer,
 ): Promise<void> {
-	// Detector inference is cheap and independent of the ASR model lock.
-	await drainVad(session, transport);
 	await runOnModel(async () => {
 		if (session.cancelled) return;
 		const stream = (session.onlineStream ??= recognizer.createStream());
@@ -733,7 +819,7 @@ async function pumpOnlineSession(
 		stream.inputFinished();
 		decodeOnlineStream(session, transport, recognizer, stream, true);
 		commitOnlineSegment(session, transport, recognizer.getResult(stream).text.trim());
-		emitSpeechEnd(session, transport);
+		closeActivity(session, transport);
 		transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
 		sessions.delete(session.id);
 	});
@@ -748,7 +834,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 	if (session.pumping) return;
 	session.pumping = true;
 	try {
-		const model = await session.model;
+		const [model, endpointer] = await Promise.all([session.model, session.endpointer]);
 		if (model.engine === "sherpa" && model.mode === "online") {
 			// Audio or Stop can arrive while awaiting the model lock; drain again
 			// until neither queued audio nor an unfinished Stop remains.
@@ -756,17 +842,24 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				await pumpOnlineSession(session, transport, model.recognizer);
 				if (session.audioQueue.length === 0 && !session.ended) break;
 			}
-			// Detector work queued during the decode still needs its edges.
-			await drainVad(session, transport);
 			return;
 		}
+		if (!endpointer) throw new Error(`stt: ${session.spec.key} session started without an endpointer`);
+		// Segmentation runs here rather than on message arrival: it needs the
+		// loaded VAD, and audio that lands mid-decode is picked up on the next pass.
 		while (!session.cancelled) {
-			await drainVad(session, transport);
+			ingestQueuedAudio(session, endpointer);
+			if (session.ended && !session.flushed) {
+				session.flushed = true;
+				session.pendingPartial = null;
+				ingestStreamEvents(session, endpointer.flush());
+				continue;
+			}
 			if (session.segmentQueue.length > 0) {
 				const audio = session.segmentQueue.shift()!;
-				// A fresh segment supersedes any queued preview for the prior one.
-				session.pendingPartial = null;
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				const text = await runOnModel(() =>
+					session.cancelled ? Promise.resolve("") : decodeSegment(model, session.spec, audio, session.language),
+				);
 				if (session.cancelled) return;
 				if (text.length > 0) {
 					session.committed.push(text);
@@ -778,26 +871,28 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				const audio = session.pendingPartial;
 				session.pendingPartial = null;
 				const startedAt = performance.now();
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				const text = await runOnModel(() =>
+					session.cancelled ? Promise.resolve("") : decodeSegment(model, session.spec, audio, session.language),
+				);
 				if (session.cancelled) return;
-				session.endpointer.notePartialDecode(performance.now() - startedAt);
-				if (!session.endpointer.partialsEnabled) session.pendingPartial = null;
-				// Skip a now-stale preview if a segment finalized mid-decode.
-				if (text.length > 0 && session.segmentQueue.length === 0) {
+				endpointer.notePartialDecode(performance.now() - startedAt);
+				// Audio queued during the decode may already have closed this utterance.
+				ingestQueuedAudio(session, endpointer);
+				if (!session.ended && text.length > 0 && session.segmentQueue.length === 0) {
 					transport.send({ type: "partial", id: session.id, text });
 				}
 				continue;
 			}
 			break;
 		}
-		if (session.ended && !session.cancelled && session.segmentQueue.length === 0 && !session.pendingPartial) {
-			emitSpeechEnd(session, transport);
+		if (session.flushed && !session.cancelled && session.segmentQueue.length === 0 && !session.pendingPartial) {
+			closeActivity(session, transport);
 			transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
 			sessions.delete(session.id);
 		}
 	} catch (error) {
+		closeActivity(session, transport);
 		if (!session.cancelled) transport.send({ type: "error", id: session.id, error: errorText(error) });
-		emitSpeechEnd(session, transport);
 		sessions.delete(session.id);
 	} finally {
 		session.pumping = false;
@@ -820,29 +915,20 @@ function handleStreamMessage(
 	switch (message.type) {
 		case "stream_audio":
 			if (session.ended) return;
-			if (session.speechDetection === "silero") session.vadAudio.push(message.audio);
-			if (session.spec.engine === "sherpa" && session.spec.mode === "online") {
-				session.audioQueue.push(message.audio);
-			} else {
-				ingestStreamEvents(session, session.endpointer.push(message.audio));
-			}
+			// Only gated audio reaches the online recognizer or its endpointer.
+			session.audioQueue.push(message.audio);
 			void pumpSession(session, transport);
 			return;
 		case "stream_detect":
 			if (session.ended) return;
-			if (session.speechDetection === "silero") {
-				session.vadAudio.push(message.audio);
-				void pumpSession(session, transport);
-			}
+			feedActivity(session, transport, message.audio);
 			return;
 		case "stream_stop":
 			if (session.ended) return;
 			session.ended = true;
 			session.pendingPartial = null;
-			session.vadFlush = true;
-			if (!(session.spec.engine === "sherpa" && session.spec.mode === "online")) {
-				ingestStreamEvents(session, session.endpointer.flush());
-			}
+			// Utterance models flush their trailing segment in the pump loop once the
+			// endpointer has loaded; online models finalize on their own endpoint.
 			void pumpSession(session, transport);
 			return;
 		case "stream_cancel":
@@ -850,9 +936,7 @@ function handleStreamMessage(
 			session.audioQueue.length = 0;
 			session.segmentQueue.length = 0;
 			session.pendingPartial = null;
-			session.vadAudio.length = 0;
-			session.vadFlush = false;
-			emitSpeechEnd(session, transport);
+			closeActivity(session, transport);
 			sessions.delete(message.id);
 			return;
 	}

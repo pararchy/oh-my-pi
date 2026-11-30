@@ -6,11 +6,12 @@ import {
 	resolveRuntimeModule,
 	type RuntimeInstallPhase,
 } from "@oh-my-pi/pi-utils";
+import type { SpeechDetector } from "./endpointer";
 
 /** Native speech package installed by the shared STT runtime loader. */
 export const SHERPA_PACKAGE = "sherpa-onnx-node";
 /** Pinned speech runtime version shared by installation and cache paths. */
-export const SHERPA_VERSION = "1.13.2";
+export const SHERPA_VERSION = "2.0.3";
 
 interface SherpaOfflineResult {
 	text?: string;
@@ -74,13 +75,7 @@ export interface SherpaVadConfig {
  * neural model synchronously on 30 ms windows; `isDetected` reflects whether
  * speech is currently open (true from onset until a segment finalizes).
  */
-export interface SherpaVad {
-	acceptWaveform(samples: Float32Array): void;
-	isDetected(): boolean;
-	isEmpty(): boolean;
-	front(): { samples: Float32Array };
-	pop(): void;
-	flush(): void;
+export interface SherpaVad extends SpeechDetector {
 	clear(): void;
 }
 
@@ -90,6 +85,7 @@ export interface SherpaRuntime {
 		createAsync(config: SherpaOfflineConfig): Promise<SherpaOfflineRecognizer>;
 	};
 	OnlineRecognizer: new (config: SherpaOfflineConfig & { enableEndpoint: boolean }) => SherpaOnlineRecognizer;
+	/** `bufferSizeInSeconds` bounds the detector's internal sample ring. */
 	Vad: new (config: SherpaVadConfig, bufferSizeInSeconds: number) => SherpaVad;
 }
 

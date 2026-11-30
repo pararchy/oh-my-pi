@@ -73,15 +73,15 @@ export const cfgLiveEngine = register({
 		label: "Live Engine",
 		description:
 			"Voice backend for /live: 'codex' uses OpenAI realtime; 'local' uses on-device speech recognition " +
-			"and Kokoro playback with the session's configured model. Cloud models still receive the transcript.",
+			"with the session's configured model and speech settings. Cloud models still receive the transcript.",
 		options: [
 			{ value: "codex", label: "Codex (remote realtime model)" },
-			{ value: "local", label: "Local (on-device STT + session model + Kokoro)" },
+			{ value: "local", label: "Local (on-device STT + session model + speech synthesis)" },
 		],
 	},
 });
 
-/** Kokoro voice for the local engine; empty falls back to `speech.voice`, then the model default. */
+/** Phonon voice for the local engine; empty falls back to `speech.voice`, then the model default. */
 export const cfgLiveLocalVoice = register({
 	id: "live.localVoice",
 	type: "enum",
@@ -91,7 +91,7 @@ export const cfgLiveLocalVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Local Voice",
-		description: "Kokoro voice for the local /live engine; empty uses the Speech Vocalization Voice setting",
+		description: "Phonon voice for the local /live engine; empty uses the Speech Vocalization Voice setting",
 		options: [{ value: "", label: "Same as Speech Vocalization Voice" }, ...TTS_LOCAL_VOICE_OPTIONS],
 	},
 });

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
+import * as workerRuntime from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
+import type { DetectedSpeech } from "../src/stt/endpointer";
 import * as registry from "../src/stt/models";
+import * as device from "../src/tiny/device";
 import * as runtime from "../src/stt/sherpa-runtime";
 
 // A stateful native-API double: each positive sample introduces a token, -1
@@ -69,56 +71,6 @@ class OnlineRecognizer implements runtime.SherpaOnlineRecognizer {
 	}
 }
 
-// Deterministic detector double: a 7 sample opens speech (queueing a finalized
-// run), a -7 sample closes it; `flush` ends any open run like the native API.
-class FakeVad implements runtime.SherpaVad {
-	static instances: FakeVad[] = [];
-	fed: Float32Array[] = [];
-	detected = false;
-	#empty = true;
-
-	constructor() {
-		FakeVad.instances.push(this);
-	}
-
-	acceptWaveform(samples: Float32Array): void {
-		this.fed.push(samples);
-		for (const sample of samples) {
-			if (sample === 7) {
-				this.detected = true;
-				this.#empty = false;
-			} else if (sample === -7) {
-				this.detected = false;
-			}
-		}
-	}
-
-	isDetected(): boolean {
-		return this.detected;
-	}
-
-	isEmpty(): boolean {
-		return this.#empty;
-	}
-
-	front(): { samples: Float32Array } {
-		return { samples: new Float32Array(0) };
-	}
-
-	pop(): void {
-		this.#empty = true;
-	}
-
-	flush(): void {
-		this.detected = false;
-	}
-
-	clear(): void {
-		this.detected = false;
-		this.#empty = true;
-	}
-}
-
 class OfflineStream {
 	samples: Float32Array = new Float32Array();
 	acceptWaveform({ samples }: { samples: Float32Array; sampleRate: number }): void {
@@ -132,13 +84,69 @@ const offlineRecognizer = {
 		text: Array.from(stream.samples, sample => vocabulary[sample] ?? "").join(" "),
 	}),
 };
+// Speech is any chunk with a nonzero sample; an all-zero chunk ends the utterance.
+class Vad implements runtime.SherpaVad {
+	static instances: Vad[] = [];
+	fed: Float32Array[] = [];
+	clearCalls = 0;
+	#position = 0;
+	#start = -1;
+	#ready: DetectedSpeech[] = [];
+
+	constructor() {
+		Vad.instances.push(this);
+	}
+
+	acceptWaveform(samples: Float32Array): void {
+		this.fed.push(samples);
+		if (samples.some(sample => sample !== 0)) {
+			if (this.#start < 0) this.#start = this.#position;
+		} else {
+			this.#finish(this.#position);
+		}
+		this.#position += samples.length;
+	}
+
+	isEmpty(): boolean {
+		return this.#ready.length === 0;
+	}
+
+	isDetected(): boolean {
+		return this.#start >= 0;
+	}
+
+	front(): DetectedSpeech {
+		return this.#ready[0]!;
+	}
+
+	pop(): void {
+		this.#ready.shift();
+	}
+
+	flush(): void {
+		this.#finish(this.#position);
+	}
+
+	clear(): void {
+		this.clearCalls++;
+		this.#ready.length = 0;
+		this.#start = -1;
+	}
+
+	#finish(end: number): void {
+		if (this.#start < 0) return;
+		this.#ready.push({ start: this.#start, samples: new Float32Array(end - this.#start) });
+		this.#start = -1;
+	}
+}
+
 const nativeRuntime: runtime.SherpaRuntime = {
 	OnlineRecognizer,
 	OfflineRecognizer: { createAsync: async () => offlineRecognizer },
-	Vad: FakeVad,
+	Vad,
 };
 const onlineSpec = registry.getSttModelSpec("nemotron-streaming-en-0.6b")!;
-const offlineSpec = registry.getSttModelSpec("parakeet-tdt-0.6b-v3")!;
+const offlineSpec = registry.getSttModelSpec("fluid-speech-pro")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
 let offlineKey: registry.SttModelKey;
@@ -159,22 +167,56 @@ function harness() {
 		},
 	};
 	startSttWorker(transport);
+	const send = (message: SttWorkerInbound) => receive(message);
+	const waitFor = (type: SttWorkerOutbound["type"], id: string) => {
+		const { promise, resolve } = Promise.withResolvers<SttWorkerOutbound>();
+		const check = () => {
+			const event = events.find(item => item.type === type && "id" in item && item.id === id);
+			if (event) {
+				listeners.delete(check);
+				resolve(event);
+			}
+		};
+		listeners.add(check);
+		check();
+		return promise;
+	};
 	return {
 		events,
-		send: (message: SttWorkerInbound) => receive(message),
-		waitFor: (type: SttWorkerOutbound["type"], id: string) => {
-			const { promise, resolve } = Promise.withResolvers<SttWorkerOutbound>();
-			const check = () => {
-				const event = events.find(item => item.type === type && "id" in item && item.id === id);
-				if (event) {
-					listeners.delete(check);
-					resolve(event);
-				}
-			};
-			listeners.add(check);
-			check();
-			return promise;
+		send,
+		waitFor,
+		start: (id: string, modelKey = key) => send({ type: "stream_start", id, modelKey }),
+		audio: (id: string, ...samples: number[]) =>
+			send({ type: "stream_audio", id, audio: Float32Array.of(...samples) }),
+		stop: (id: string) => send({ type: "stream_stop", id }),
+		cancel: (id: string) => send({ type: "stream_cancel", id }),
+		/** Resolves with the final text of stream `id`. */
+		done: async (id: string) => {
+			const event = await waitFor("stream_done", id);
+			return event.type === "stream_done" ? event.text : undefined;
 		},
+		/** Number of events emitted after `act` and one more turn. */
+		eventsAfter: async (act: () => void) => {
+			act();
+			const count = events.length;
+			await nextTurn();
+			return events.length - count;
+		},
+	};
+}
+
+/** Holds the next model-file load until the returned `release`/`fail` settles it. */
+function holdModelLoad() {
+	const entered = Promise.withResolvers<void>();
+	const loaded = Promise.withResolvers<undefined>();
+	spyOn(fs, "mkdir").mockImplementationOnce(() => {
+		entered.resolve();
+		return loaded.promise;
+	});
+	return {
+		entered: entered.promise,
+		release: () => loaded.resolve(undefined),
+		fail: (error: Error) => loaded.reject(error),
 	};
 }
 
@@ -195,7 +237,7 @@ beforeEach(() => {
 	key = `online-worker-test-${++nextKey}` as registry.SttModelKey;
 	offlineKey = `offline-worker-test-${nextKey}` as registry.SttModelKey;
 	// Do not leave a fake native runtime cached for other test files.
-	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
+	spyOn(workerRuntime.MemoizedRuntime.prototype, "load").mockImplementation(build => build());
 	spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
 		requested === key ? onlineSpec : requested === offlineKey ? offlineSpec : undefined,
 	);
@@ -203,7 +245,7 @@ beforeEach(() => {
 	spyOn(fs, "mkdir").mockResolvedValue(undefined);
 	spyOn(fs, "stat").mockResolvedValue(presentFile);
 	OnlineRecognizer.instances.length = 0;
-	FakeVad.instances.length = 0;
+	Vad.instances.length = 0;
 });
 
 afterEach(() => mock.restore());
@@ -211,37 +253,31 @@ afterEach(() => mock.restore());
 describe("native online STT worker", () => {
 	it("emits changing words before Stop and feeds each chunk only once", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "live", modelKey: key });
-		const first = Float32Array.of(1);
-		const second = Float32Array.of(0, 2);
-		h.send({ type: "stream_audio", id: "live", audio: first });
+		h.start("live");
+		h.audio("live", 1);
 		await h.waitFor("partial", "live");
 		expect(transcriptEvents(h.events)).toEqual([{ type: "partial", id: "live", text: "hello" }]);
-		h.send({ type: "stream_audio", id: "live", audio: second });
+		h.audio("live", 0, 2);
 		await nextTurn();
 		expect(transcriptEvents(h.events)).toEqual([
 			{ type: "partial", id: "live", text: "hello" },
 			{ type: "partial", id: "live", text: "hello world" },
 		]);
 		const recognizer = OnlineRecognizer.instances[0]!;
-		h.send({ type: "stream_stop", id: "live" });
-		expect(await h.waitFor("stream_done", "live")).toEqual({ type: "stream_done", id: "live", text: "hello world" });
+		h.stop("live");
+		expect(await h.done("live")).toBe("hello world");
 		expect(recognizer.streams[0]!.finishCalls).toBe(1);
 	});
 
 	it("commits endpoints once and drains buffered tail tokens on Stop", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "endpoint", modelKey: key });
-		h.send({ type: "stream_audio", id: "endpoint", audio: Float32Array.of(1, -1, 2, 3) });
+		h.start("endpoint");
+		h.audio("endpoint", 1, -1, 2, 3);
 		await h.waitFor("segment", "endpoint");
-		h.send({ type: "stream_stop", id: "endpoint" });
-		h.send({ type: "stream_stop", id: "endpoint" });
-		h.send({ type: "stream_audio", id: "endpoint", audio: Float32Array.of(1) });
-		expect(await h.waitFor("stream_done", "endpoint")).toEqual({
-			type: "stream_done",
-			id: "endpoint",
-			text: "hello world tail",
-		});
+		h.stop("endpoint");
+		h.stop("endpoint");
+		h.audio("endpoint", 1);
+		expect(await h.done("endpoint")).toBe("hello world tail");
 		expect(h.events.filter(event => event.type === "segment")).toEqual([
 			{ type: "segment", id: "endpoint", index: 0, text: "hello" },
 			{ type: "segment", id: "endpoint", index: 1, text: "world tail" },
@@ -254,81 +290,57 @@ describe("native online STT worker", () => {
 	});
 
 	it("buffers startup audio and Stop while model files are loading", async () => {
-		const entered = Promise.withResolvers<void>();
-		const loaded = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => {
-			entered.resolve();
-			return loaded.promise;
-		});
+		const load = holdModelLoad();
 		const h = harness();
-		h.send({ type: "stream_start", id: "loading", modelKey: key });
-		await entered.promise;
-		h.send({ type: "stream_audio", id: "loading", audio: Float32Array.of(1) });
-		h.send({ type: "stream_audio", id: "loading", audio: Float32Array.of(2, 3) });
-		h.send({ type: "stream_stop", id: "loading" });
+		h.start("loading");
+		await load.entered;
+		h.audio("loading", 1);
+		h.audio("loading", 2, 3);
+		h.stop("loading");
 		expect(transcriptEvents(h.events)).toEqual([]);
-		loaded.resolve(undefined);
-		expect(await h.waitFor("stream_done", "loading")).toEqual({
-			type: "stream_done",
-			id: "loading",
-			text: "hello world tail",
-		});
+		load.release();
+		expect(await h.done("loading")).toBe("hello world tail");
 	});
 
 	it("suppresses all callbacks after startup cancellation and keeps the loaded model warm", async () => {
-		const entered = Promise.withResolvers<void>();
-		const loaded = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => {
-			entered.resolve();
-			return loaded.promise;
-		});
+		const load = holdModelLoad();
 		const h = harness();
-		h.send({ type: "stream_start", id: "cancelled", modelKey: key });
-		await entered.promise;
-		h.send({ type: "stream_audio", id: "cancelled", audio: Float32Array.of(1) });
-		h.send({ type: "stream_cancel", id: "cancelled" });
-		const callbacksAtCancel = h.events.length;
-		loaded.resolve(undefined);
-		await nextTurn();
-		expect(h.events).toHaveLength(callbacksAtCancel);
+		h.start("cancelled");
+		await load.entered;
+		h.audio("cancelled", 1);
+		h.cancel("cancelled");
+		expect(await h.eventsAfter(load.release)).toBe(0);
 		expect(OnlineRecognizer.instances[0]!.streams).toHaveLength(0);
-		h.send({ type: "stream_start", id: "warm", modelKey: key });
-		h.send({ type: "stream_audio", id: "warm", audio: Float32Array.of(2) });
-		h.send({ type: "stream_stop", id: "warm" });
-		expect(await h.waitFor("stream_done", "warm")).toEqual({ type: "stream_done", id: "warm", text: "world" });
+		h.start("warm");
+		h.audio("warm", 2);
+		h.stop("warm");
+		expect(await h.done("warm")).toBe("world");
 		expect(OnlineRecognizer.instances).toHaveLength(1);
 	});
 
 	it("cancels a loaded session without a final decode or callbacks", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "cancel-live", modelKey: key });
-		h.send({ type: "stream_audio", id: "cancel-live", audio: Float32Array.of(1) });
+		h.start("cancel-live");
+		h.audio("cancel-live", 1);
 		await h.waitFor("partial", "cancel-live");
-		h.send({ type: "stream_audio", id: "cancel-live", audio: Float32Array.of(3) });
-		h.send({ type: "stream_stop", id: "cancel-live" });
-		h.send({ type: "stream_cancel", id: "cancel-live" });
-		const count = h.events.length;
-		await nextTurn();
-		expect(h.events).toHaveLength(count);
+		h.audio("cancel-live", 3);
+		h.stop("cancel-live");
+		expect(await h.eventsAfter(() => h.cancel("cancel-live"))).toBe(0);
 		expect(OnlineRecognizer.instances[0]!.streams[0]!.finishCalls).toBe(0);
 	});
 
 	it("reports startup failure without waiting for audio and suppresses cancelled failure", async () => {
 		spyOn(fs, "mkdir").mockRejectedValueOnce(new Error("model cache unavailable"));
 		const h = harness();
-		h.send({ type: "stream_start", id: "failed", modelKey: key });
+		h.start("failed");
 		expect(await h.waitFor("error", "failed")).toMatchObject({
 			error: expect.stringContaining("model cache unavailable"),
 		});
-		const failedLoad = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => failedLoad.promise);
-		h.send({ type: "stream_start", id: "failed-cancel", modelKey: key });
+		const load = holdModelLoad();
+		h.start("failed-cancel");
 		await nextTurn();
-		h.send({ type: "stream_cancel", id: "failed-cancel" });
-		const count = h.events.length;
-		failedLoad.reject(new Error("cancelled cache failure"));
-		await nextTurn();
-		expect(h.events).toHaveLength(count);
+		h.cancel("failed-cancel");
+		expect(await h.eventsAfter(() => load.fail(new Error("cancelled cache failure")))).toBe(0);
 	});
 
 	it("propagates native decode errors through the existing error protocol", async () => {
@@ -336,12 +348,12 @@ describe("native online STT worker", () => {
 			throw new Error("native decode failed");
 		});
 		const h = harness();
-		h.send({ type: "stream_start", id: "decode-error", modelKey: key });
-		h.send({ type: "stream_audio", id: "decode-error", audio: Float32Array.of(1) });
+		h.start("decode-error");
+		h.audio("decode-error", 1);
 		expect(await h.waitFor("error", "decode-error")).toMatchObject({
 			error: expect.stringContaining("native decode failed"),
 		});
-		h.send({ type: "stream_stop", id: "decode-error" });
+		h.stop("decode-error");
 		await nextTurn();
 		expect(h.events.some(event => event.type === "stream_done")).toBe(false);
 	});
@@ -375,72 +387,130 @@ describe("native online STT worker", () => {
 			return { text: stream.samples.length > 0 ? "hello" : "" };
 		});
 		const h = harness();
-		h.send({ type: "stream_start", id: "slow", modelKey: offlineKey });
+		h.start("slow", offlineKey);
 		const speech = new Float32Array(16_000 * 0.6).fill(0.1);
 		for (let i = 0; i < 3; i++) {
 			h.send({ type: "stream_audio", id: "slow", audio: speech });
 			await nextTurn();
 		}
 		expect(h.events.filter(event => event.type === "partial")).toHaveLength(2);
-		h.send({ type: "stream_stop", id: "slow" });
-		expect(await h.waitFor("stream_done", "slow")).toEqual({ type: "stream_done", id: "slow", text: "hello" });
+		h.stop("slow");
+		expect(await h.done("slow")).toBe("hello");
 	});
 });
 
 describe("online stream terminal boundaries", () => {
 	it("finishes an empty stream without inventing a segment", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "empty", modelKey: key });
-		h.send({ type: "stream_stop", id: "empty" });
-		expect(await h.waitFor("stream_done", "empty")).toEqual({ type: "stream_done", id: "empty", text: "" });
+		h.start("empty");
+		h.stop("empty");
+		expect(await h.done("empty")).toBe("");
 		expect(transcriptEvents(h.events)).toEqual([{ type: "stream_done", id: "empty", text: "" }]);
 	});
 
 	it("does not recommit an endpoint when Stop has no remaining speech", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "last-endpoint", modelKey: key });
-		h.send({ type: "stream_audio", id: "last-endpoint", audio: Float32Array.of(1, -1) });
+		h.start("last-endpoint");
+		h.audio("last-endpoint", 1, -1);
 		await h.waitFor("segment", "last-endpoint");
-		h.send({ type: "stream_stop", id: "last-endpoint" });
-		expect(await h.waitFor("stream_done", "last-endpoint")).toEqual({
-			type: "stream_done",
-			id: "last-endpoint",
-			text: "hello",
-		});
+		h.stop("last-endpoint");
+		expect(await h.done("last-endpoint")).toBe("hello");
 		expect(h.events.filter(event => event.type === "segment")).toHaveLength(1);
 	});
 
 	it("cancels before the asynchronous model load begins", async () => {
 		const h = harness();
-		h.send({ type: "stream_start", id: "cancel-now", modelKey: key });
-		h.send({ type: "stream_cancel", id: "cancel-now" });
+		h.start("cancel-now");
+		h.cancel("cancel-now");
 		await nextTurn();
 		expect(h.events).toEqual([]);
 		expect(OnlineRecognizer.instances[0]!.streams).toHaveLength(0);
 	});
 });
+
+describe("accelerated device fallback", () => {
+	it("tells the client which device the model fell back to and why", async () => {
+		// The worker keeps loaded models warm; only this test loads whisper-base.
+		const whisperKey: registry.SttModelKey = "whisper-base";
+		mock.restore();
+		spyOn(workerRuntime.MemoizedRuntime.prototype, "load").mockImplementation(build => build());
+		spyOn(fs, "mkdir").mockResolvedValue(undefined);
+		spyOn(fs, "stat").mockResolvedValue(presentFile);
+		spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
+		spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cuda", "cpu"]);
+		const transformers = {
+			env: {},
+			LogLevel: { ERROR: "error" },
+			pipeline: async (_task: string, _repo: string, options: { device: string }) => {
+				if (options.device === "cuda") throw new Error("CUDA out of memory\nstack");
+				return async () => ({ text: "fallback transcript" });
+			},
+		};
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		const h = harness();
+		h.start("gpu", whisperKey);
+		expect(await h.waitFor("device_fallback", "gpu")).toEqual({
+			type: "device_fallback",
+			id: "gpu",
+			modelKey: whisperKey,
+			device: "cuda",
+			fallbackDevice: "cpu",
+			error: "CUDA out of memory\nstack",
+		});
+		h.audio("gpu", 1);
+		h.stop("gpu");
+		expect(await h.done("gpu")).toBe("fallback transcript");
+	});
+});
+
+describe("offline stream cancellation", () => {
+	it("does not decode a cancelled utterance waiting on another model operation", async () => {
+		const entered = Promise.withResolvers<void>();
+		const decode = Promise.withResolvers<{ text: string }>();
+		const decodeAsync = spyOn(offlineRecognizer, "decodeAsync").mockImplementationOnce(() => {
+			entered.resolve();
+			return decode.promise;
+		});
+		const h = harness();
+		h.send({ type: "transcribe", id: "blocking-decode", modelKey: offlineKey, audio: Float32Array.of(1) });
+		await entered.promise;
+		h.start("cancel-queued", offlineKey);
+		h.audio("cancel-queued", 2);
+		h.stop("cancel-queued");
+		await nextTurn();
+		h.cancel("cancel-queued");
+		decode.resolve({ text: "hello" });
+		await h.waitFor("transcription", "blocking-decode");
+		await nextTurn();
+		expect(decodeAsync).toHaveBeenCalledTimes(1);
+		expect(transcriptEvents(h.events)).toEqual([]);
+	});
+});
+
 describe("neural speech detection", () => {
 	it("emits detector and speech-state edges for silero sessions", async () => {
 		const h = harness();
 		h.send({ type: "stream_start", id: "vad", modelKey: key, speechDetection: "silero" });
 		expect(await h.waitFor("detector", "vad")).toEqual({ type: "detector", id: "vad", detector: "silero" });
-		const vad = FakeVad.instances[0]!;
-		h.send({ type: "stream_audio", id: "vad", audio: Float32Array.of(7) });
+		const vad = Vad.instances[0]!;
+		h.send({ type: "stream_detect", id: "vad", audio: Float32Array.of(7) });
+		h.audio("vad", 1);
 		expect(await h.waitFor("speech_activity", "vad")).toEqual({
 			type: "speech_activity",
 			id: "vad",
 			active: true,
 		});
-		h.send({ type: "stream_detect", id: "vad", audio: Float32Array.of(-7) });
+		h.send({ type: "stream_detect", id: "vad", audio: Float32Array.of(0) });
 		await nextTurn();
 		await nextTurn();
 		expect(h.events.filter(event => event.type === "speech_activity")).toEqual([
 			{ type: "speech_activity", id: "vad", active: true },
 			{ type: "speech_activity", id: "vad", active: false },
 		]);
-		expect(vad.fed.map(chunk => chunk[0])).toEqual([7, -7]);
+		expect(vad.fed.map(chunk => chunk[0])).toEqual([7, 0]);
 		h.send({ type: "stream_stop", id: "vad" });
-		await h.waitFor("stream_done", "vad");
+		expect(await h.done("vad")).toBe("hello");
+		expect(vad.clearCalls).toBe(1);
 	});
 
 	it("keeps detect-only audio out of the recognizer", async () => {
@@ -451,7 +521,7 @@ describe("neural speech detection", () => {
 		await nextTurn();
 		expect(transcriptEvents(h.events)).toEqual([]);
 		expect(OnlineRecognizer.instances[0]!.streams[0]?.pending ?? []).toEqual([]);
-		expect(FakeVad.instances[0]!.fed[0]![0]).toBe(1);
+		expect(Vad.instances[0]!.fed[0]![0]).toBe(1);
 		h.send({ type: "stream_audio", id: "detect-only", audio: Float32Array.of(1) });
 		expect(await h.waitFor("partial", "detect-only")).toEqual({
 			type: "partial",
@@ -482,7 +552,7 @@ describe("neural speech detection", () => {
 		const h = harness();
 		h.send({ type: "stream_start", id: "vad-stop", modelKey: key, speechDetection: "silero" });
 		await h.waitFor("detector", "vad-stop");
-		h.send({ type: "stream_audio", id: "vad-stop", audio: Float32Array.of(7) });
+		h.send({ type: "stream_detect", id: "vad-stop", audio: Float32Array.of(7) });
 		await h.waitFor("speech_activity", "vad-stop");
 		h.send({ type: "stream_stop", id: "vad-stop" });
 		await h.waitFor("stream_done", "vad-stop");
@@ -493,27 +563,28 @@ describe("neural speech detection", () => {
 
 		h.send({ type: "stream_start", id: "vad-cancel", modelKey: key, speechDetection: "silero" });
 		await h.waitFor("detector", "vad-cancel");
-		h.send({ type: "stream_audio", id: "vad-cancel", audio: Float32Array.of(7) });
+		h.send({ type: "stream_detect", id: "vad-cancel", audio: Float32Array.of(7) });
 		await h.waitFor("speech_activity", "vad-cancel");
 		h.send({ type: "stream_cancel", id: "vad-cancel" });
 		expect(h.events.filter(event => event.type === "speech_activity" && event.id === "vad-cancel")).toEqual([
 			{ type: "speech_activity", id: "vad-cancel", active: true },
 			{ type: "speech_activity", id: "vad-cancel", active: false },
 		]);
+		expect(Vad.instances.map(vad => vad.clearCalls)).toEqual([1, 1]);
 	});
 
 	it("answers vad_prepare for warming the detector cache", async () => {
 		const h = harness();
 		h.send({ type: "vad_prepare", id: "warm", modelKey: key });
 		expect(await h.waitFor("vad_ready", "warm")).toEqual({ type: "vad_ready", id: "warm" });
-		expect(FakeVad.instances).toHaveLength(1);
+		expect(Vad.instances.map(vad => vad.clearCalls)).toEqual([1]);
 	});
 
 	it("emits the closing speech edge before stream_done so the client still sees it", async () => {
 		const h = harness();
 		h.send({ type: "stream_start", id: "edge-order", modelKey: key, speechDetection: "silero" });
 		await h.waitFor("detector", "edge-order");
-		h.send({ type: "stream_audio", id: "edge-order", audio: Float32Array.of(7) });
+		h.send({ type: "stream_detect", id: "edge-order", audio: Float32Array.of(7) });
 		await h.waitFor("speech_activity", "edge-order");
 		h.send({ type: "stream_stop", id: "edge-order" });
 		await h.waitFor("stream_done", "edge-order");
@@ -523,5 +594,28 @@ describe("neural speech detection", () => {
 			{ type: "speech_activity", id: "edge-order", active: false },
 			{ type: "stream_done", id: "edge-order", text: expect.any(String) },
 		]);
+	});
+
+	it("reports activity during an offline preview decode and drops the stale preview at its endpoint", async () => {
+		const entered = Promise.withResolvers<void>();
+		const preview = Promise.withResolvers<{ text: string }>();
+		spyOn(offlineRecognizer, "decodeAsync").mockImplementationOnce(() => {
+			entered.resolve();
+			return preview.promise;
+		});
+		const h = harness();
+		const id = "offline-activity";
+		h.send({ type: "stream_start", id, modelKey: offlineKey, speechDetection: "silero" });
+		await h.waitFor("detector", id);
+		h.send({ type: "stream_audio", id, audio: new Float32Array(8_000).fill(1, 0, 1) });
+		await entered.promise;
+		h.send({ type: "stream_detect", id, audio: Float32Array.of(7) });
+		expect(await h.waitFor("speech_activity", id)).toEqual({ type: "speech_activity", id, active: true });
+		h.audio(id, 0);
+		preview.resolve({ text: "stale preview" });
+		await h.waitFor("segment", id);
+		h.stop(id);
+		expect(await h.done(id)).toBe("hello");
+		expect(h.events.filter(event => event.type === "partial")).toEqual([]);
 	});
 });

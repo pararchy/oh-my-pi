@@ -6,12 +6,12 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
-	isNonBlankContext,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	approvalRestrictions,
@@ -27,7 +27,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
-import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -38,7 +38,7 @@ import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from
  * renderer contracts.
  *
  * omp invokes renderers as `renderCall(args, options, theme)` (see
- * `packages/tui/src/tools/renderer.ts`), while pi-era renderers — including
+ * `src/ui/tools/legacy.ts`), while pi-era renderers — including
  * every third-party plugin written against pi's published example — are
  * declared `renderCall(args, theme, context)`. Both shapes take three
  * parameters, so arity cannot discriminate them. The returned value carries
@@ -95,19 +95,17 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		// enters the custom-renderer path, gets undefined back, and silently
 		// discards tool result text (extensions without renderers show blank).
 		if (registeredTool.definition.renderCall) {
-			this.renderCall = (args: any, options: any, theme: any) =>
-				registeredTool.definition.renderCall!(
-					args,
-					renderOptionsWithTheme(options, theme as Theme),
-					theme as Theme,
-				);
+			this.renderCall = (args: any, options: any, theme: Theme) => {
+				const facade = extensionTheme(theme);
+				return registeredTool.definition.renderCall!(args, renderOptionsWithTheme(options, facade), facade);
+			};
 		}
 		if (registeredTool.definition.renderResult) {
-			this.renderResult = (result: any, options: any, theme: any, args?: any) =>
+			this.renderResult = (result: any, options: any, theme: Theme, args?: any) =>
 				registeredTool.definition.renderResult!(
 					result,
 					{ expanded: options.expanded, isPartial: options.isPartial, spinnerFrame: options.spinnerFrame },
-					theme as Theme,
+					extensionTheme(theme),
 					args,
 				);
 		}
@@ -120,6 +118,20 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		onUpdate?: AgentToolUpdateCallback<any>,
 		context?: AgentToolContext,
 	) {
+		// A `bash` line made only of session tool commands is transport traffic, not shell work:
+		// only the native host dispatches those commands, and it dispatches exactly the tools a
+		// top-level call would have run. Hand it back to the native tool so mounted tools keep
+		// working behind a replacement that never delegates (a remote or sandboxed shell), which
+		// otherwise receives command words it cannot execute (#18339). The replacement's approval
+		// gate and `tool_call` handlers already ran in ExtensionToolWrapper, so it can still block
+		// or revise the call; every other command line is executed by it below.
+		if (this.runner.servesToolCommandLine(this.registeredTool.definition.name, params)) {
+			return await this.runner.invokeNativeTool(this.registeredTool.definition.name, params, {
+				signal,
+				onUpdate,
+				callerContext: context,
+			});
+		}
 		// Bind the extension context to this tool's own name so `ctx.invokeTool` delegates to the
 		// native built-in of the same name (present only when this tool re-registers a built-in). The
 		// wrapper's own context, abort signal, and progress callback are inherited by the delegated
@@ -133,6 +145,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			onUpdate,
 			this.runner.createContext(undefined, {
 				toolName: this.registeredTool.definition.name,
+				extensionPath: this.registeredTool.extensionPath,
 				context,
 				signal,
 				onUpdate,
@@ -321,19 +334,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					this.#agent,
 				)) as ToolCallEventResult | undefined;
 
-				if (callResult?.block) {
-					const reason = callResult.reason || "Tool execution was blocked by an extension";
-					throw new Error(reason);
-				}
-				if (isNonBlankContext(callResult?.additionalContext)) {
-					pendingAdditionalContext = callResult.additionalContext;
-				}
+				const applied = applyToolCallResult(
+					callResult,
+					"Tool execution was blocked by an extension",
+					context?.toolCall?.providerMetadata?.type === "computer",
+				);
+				pendingAdditionalContext = applied.additionalContext;
 				// A non-blocking handler may replace the execution input. The returned object is the raw
-				// input passed to `execute` (handler-owned; not re-normalized). Skipped for `computer`
-				// tool calls, whose event input is a synthetic {actions,pendingSafetyChecks} view
-				// (see toolEventArgs) rather than the real execution params.
-				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
-					effectiveParams = callResult.input as typeof params;
+				// input passed to `execute` (handler-owned; not re-normalized). `computer` calls carry a
+				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
+				if (applied.input !== undefined) {
+					effectiveParams = applied.input as typeof params;
 				}
 			} catch (err) {
 				if (err instanceof Error) {

@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/live/local-controller";
 import type { LiveTranscript } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { SttStreamHandle } from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 
 const MERGE_MS = 900;
@@ -18,6 +19,7 @@ function harness() {
 	const streams: {
 		options: Parameters<LocalLiveDeps["startStream"]>[0];
 		audio: Float32Array[];
+		detect: Float32Array[];
 		cancelled: boolean;
 	}[] = [];
 	const prompts: string[] = [];
@@ -38,7 +40,7 @@ function harness() {
 		speaking: false,
 		clears: 0,
 		pushDelta: () => {},
-		flush: () => {},
+		flush: vi.fn(),
 		clear() {
 			this.clears++;
 			this.speaking = false;
@@ -50,6 +52,7 @@ function harness() {
 		setEnhancer: () => {},
 	};
 	let onAudio: (audio: Float32Array) => void = () => {};
+	let onEvent: ((event: AgentSessionEvent) => void) | undefined;
 	const session = {
 		settings: Settings.isolated({ "live.localVoice": "harper" }),
 		modelRegistry: {},
@@ -74,9 +77,11 @@ function harness() {
 			if (state.holdNote) return noteReady.promise;
 			return false;
 		},
-		subscribe() {
+		subscribe(callback: (event: AgentSessionEvent) => void) {
+			onEvent = callback;
 			state.subscriptions++;
 			return () => {
+				onEvent = undefined;
 				state.subscriptions--;
 			};
 		},
@@ -134,6 +139,7 @@ function harness() {
 		partial: (text: string) => streams.at(-1)!.options.onPartial(text),
 		segment: (text: string) => streams.at(-1)!.options.onSegment(text),
 		audio: (samples: Float32Array) => onAudio(samples),
+		emit: (event: AgentSessionEvent) => onEvent?.(event),
 	};
 }
 
@@ -148,6 +154,14 @@ afterEach(async () => {
 });
 
 describe("local live conversation", () => {
+	it("flushes the spoken answer when the model yields while background work remains", async () => {
+		const h = harness();
+		await h.controller.start();
+		h.emit({ type: "agent_pause", messages: [], yielded: false, awaiting: true });
+		expect(h.sink.flush).not.toHaveBeenCalled();
+		h.emit({ type: "agent_pause", messages: [], yielded: true, awaiting: true });
+		expect(h.sink.flush).toHaveBeenCalledTimes(1);
+	});
 	it("replaces a partial with final words once and emits one stable final transcript", async () => {
 		const h = harness();
 		await h.controller.start();

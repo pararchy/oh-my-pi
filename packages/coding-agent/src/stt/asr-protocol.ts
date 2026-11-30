@@ -48,6 +48,16 @@ export type SttWorkerOutbound =
 	| { type: "vad_ready"; id: string }
 	| { type: "error"; id: string; error: string }
 	| { type: "progress"; id: string; event: SttProgressEvent }
+	// The accelerated device failed to load the model (e.g. out of VRAM) and the
+	// worker fell back to `fallbackDevice`; sent once per model load.
+	| {
+			type: "device_fallback";
+			id: string;
+			modelKey: SttModelKey;
+			device: string;
+			fallbackDevice: string;
+			error: string;
+	  }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
 	// ── Live streaming session ──
 	// `partial` is the volatile transcript of the in-progress speech segment
@@ -57,8 +67,8 @@ export type SttWorkerOutbound =
 	| { type: "partial"; id: string; text: string }
 	| { type: "segment"; id: string; index: number; text: string }
 	| { type: "speech_activity"; id: string; active: boolean }
-	// `detector` reports which speech detector the session ended up with —
-	// `"energy"` when no neural detector was requested or its load failed.
+	// `detector` reports the result when Silero is requested, including an
+	// `"energy"` fallback if the neural detector is unavailable.
 	| { type: "detector"; id: string; detector: SpeechDetection }
 	| { type: "stream_done"; id: string; text: string };
 

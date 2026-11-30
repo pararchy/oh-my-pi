@@ -13,9 +13,10 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
-import { reasonShows, type SpotlightReason } from "@oh-my-pi/pi-tui/chat/spotlight";
-import { isMarkdownPath } from "@oh-my-pi/pi-tui/lang-from-path";
-import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
+import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
+import { isMarkdownPath } from "../../utils/lang-from-path";
+import { splitPathAndSel } from "../../tools/details/read";
+import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };
 import { parseSel } from "../../tools/read-selector";
@@ -62,6 +63,17 @@ import {
  * Each line is appended right after it, so trailing whitespace (an editor's final newline) is trimmed.
  */
 export const SHAPE_PROBE: string = shapeProbe.trimEnd();
+
+/**
+ * The intent-grounded probe sent when the call carries a non-empty intent: places `{intent}` inside the measured
+ * tail so shallow attention heads attend directly from the call's goal onto matching output lines.
+ */
+export const SHAPE_INTENT_PROBE: string = shapeIntentProbe.trimEnd();
+
+/** The Spotlight probe for a call: intent-grounded when `intent` is non-empty, else {@link SHAPE_PROBE}. */
+export function shapeProbeFor(intent: string): string {
+	return intent.trim() ? SHAPE_INTENT_PROBE : SHAPE_PROBE;
+}
 
 /** The system prompt's Tool I/O notice on how shaped output reads (read narrowly, batch calls). */
 export const SHAPE_RULE: string = shapeRule.trim();
@@ -380,6 +392,23 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 	return keep;
 }
 
+/**
+ * Runs of already-seen lines that shaping may collapse ({@link witnessedRuns}), or none for `edit` results.
+ *
+ * Intentionally limited to `edit`: search and read tools (`read`, `grep`, `ast_grep`) also record seen rows in
+ * `EditStore`, but Spotlight shrinks their repeated/long output by design, whereas `edit` is already exempt from the
+ * valve up to 12k and its numbered rows are the edit confirmation the model verifies in place.
+ */
+function seenRuns(run: Run, lines: readonly string[], minRun: number, keep: readonly boolean[]): Witnessed {
+	if (run.input.tool === "edit") {
+		return {
+			mask: Array.from<boolean>({ length: lines.length }).fill(false),
+			starts: Array.from<boolean>({ length: lines.length }).fill(false),
+		};
+	}
+	return witnessedRuns(lines, run.state.seen, minRun, keep);
+}
+
 /** `seen.mask` without the runs whose text (newlines included) is shorter than their marker plus {@link SEEN_MARGIN}. */
 function payingRuns(lines: readonly string[], seen: Witnessed): boolean[] {
 	const out = [...seen.mask];
@@ -403,7 +432,8 @@ function payingRuns(lines: readonly string[], seen: Witnessed): boolean[] {
  */
 async function collapseSeen(run: Run, view: View, steps: string[]): Promise<View> {
 	const keep = seenKeeps(run, view.lines);
-	const seen = witnessedRuns(view.lines, run.state.seen, SHORT_SEEN_RUN, keep);
+	const seen = seenRuns(run, view.lines, SHORT_SEEN_RUN, keep);
+	if (!seen.mask.includes(true)) return view;
 	const mask = payingRuns(view.lines, seen);
 	if (!mask.includes(true)) return view;
 	noteWhy(
@@ -451,10 +481,11 @@ function viewOrigin(run: Run, view: View): Origin | undefined {
 }
 
 /**
- * The base layers, then the valve: already-seen runs collapse, lines over 400 characters keep 280, and a result over
- * 3.9k (the agent's own program output past 7.8k) is cut to ~3k, except outlines, source reads, sub-agent reports
- * (`task`, `wait`, `omp -p`), edit results and `pr://` / `issue://` threads up to 12k, and pictures. Output repeating
- * one line shape is cut to the lines that differ, its ends, and a line naming the shape.
+ * The base layers, then the valve: already-seen runs collapse except in edit results ({@link seenRuns}); lines over
+ * 400 characters keep 280, and a result over 3.9k (the agent's own program output past 7.8k) is cut to ~3k, except
+ * outlines, source reads, sub-agent reports (`task`, `wait`, `omp -p`), edit results and `pr://` / `issue://` threads
+ * up to 12k, and pictures. Output repeating one line shape is cut to the lines that differ, its ends, and a line naming
+ * the shape.
  * Re-asks (results up to 12k bringing back lines a cut hid) and reads of folded code come back whole.
  */
 async function shapeSubject(
@@ -481,7 +512,7 @@ async function shapeSubject(
 	if (again) bump(run, "reasks");
 
 	const keep = seenKeeps(run, lines);
-	const { mask: witnessed, starts } = witnessedRuns(lines, state.seen, again ? Math.min(SEEN_RUN, 2) : SEEN_RUN, keep);
+	const { mask: witnessed, starts } = seenRuns(run, lines, again ? Math.min(SEEN_RUN, 2) : SEEN_RUN, keep);
 	const width = lines.map(l => (!again && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {

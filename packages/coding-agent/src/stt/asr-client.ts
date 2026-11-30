@@ -47,7 +47,7 @@ export interface SttStreamHandle {
 export interface SttStreamOptions {
 	language?: string;
 	signal?: AbortSignal;
-	/** Local voice uses Silero; dictation callers retain their existing energy detector. */
+	/** Enable Silero speech-activity events for raw mic frames sent through `pushDetect`. */
 	speechDetection?: SpeechDetection;
 	onSpeech?: (active: boolean) => void;
 	/** Resolved speech detector; `"energy"` when the neural path fell back. */
@@ -57,12 +57,21 @@ export interface SttStreamOptions {
 	onPartial?: (text: string) => void;
 	/** A finalized segment, emitted once when the endpointer commits it. */
 	onSegment?: (text: string, index: number) => void;
+	/** The accelerated device failed to load the model; the worker runs on `fallbackDevice` instead. */
+	onDeviceFallback?: (fallback: SttDeviceFallback) => void;
+}
+
+export interface SttDeviceFallback {
+	device: string;
+	fallbackDevice: string;
+	error: string;
 }
 
 interface StreamState {
 	modelKey: SttModelKey;
 	onPartial: ((text: string) => void) | undefined;
 	onSegment: ((text: string, index: number) => void) | undefined;
+	onDeviceFallback: ((fallback: SttDeviceFallback) => void) | undefined;
 	onSpeech: SttStreamOptions["onSpeech"];
 	onDetector: SttStreamOptions["onDetector"];
 	onError: SttStreamOptions["onError"];
@@ -162,6 +171,7 @@ export class SttClient {
 			modelKey,
 			onPartial: options.onPartial,
 			onSegment: options.onSegment,
+			onDeviceFallback: options.onDeviceFallback,
 			onSpeech: options.onSpeech,
 			onError: options.onError,
 			onDetector: options.onDetector,
@@ -212,6 +222,11 @@ export class SttClient {
 	}
 
 	#handleMessage(message: ModelWorkerMessage<SttWorkerOutbound>): void {
+		if (message.type === "device_fallback") {
+			const { device, fallbackDevice, error } = message;
+			this.#streams.get(message.id)?.onDeviceFallback?.({ device, fallbackDevice, error });
+			return;
+		}
 		if (
 			message.type === "partial" ||
 			message.type === "segment" ||
