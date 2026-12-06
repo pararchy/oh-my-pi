@@ -132,7 +132,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #grimoire = process.env.PARA_OMP_LAYOUT === "top";
 	readonly #hookLines = computed(() =>
 		[...this.#hooks()]
-			.filter(([key]) => !this.#grimoire || (key !== "para-launch-profile" && key !== "spirit" && key !== "mcp"))
+			.filter(([key]) => !this.#grimoire || (key !== "para-launch-profile" && key !== "spirit" && key !== "mcp" && key !== "dictate"))
 			.sort(([a], [b]) => a.localeCompare(b))
 			.map(([, text]) => text),
 	);

@@ -34,6 +34,9 @@ test("Grimoire pins draft media and live controls through scroll, resize and cal
 			expect(rows[shortcut]).toMatch(/^\/live · /);
 		};
 		checkVoiceHint(term.screen());
+		mode.setHookStatus("dictate", "● ▁▃ listening…");
+		await term.waitFor(rows => rowOf(rows, "listening…") === rowOf(rows, "/live") + 1);
+		mode.setHookStatus("dictate", undefined);
 
 		for (let i = 0; i < 48; i++) term.frame.shell.transcript.append(() => <text text={`chat message ${i}`} />);
 		term.type("draft kept after call");

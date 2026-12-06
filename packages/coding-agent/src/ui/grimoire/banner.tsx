@@ -58,6 +58,8 @@ export function GrimoireBanner(props: {
 		if (profile) left.push(profile);
 		const liveKey = actionKey("app.live.toggle");
 		left.push(liveKey ? `/live · ${liveKey}` : "/live");
+		const dictate = hooks?.get("dictate");
+		if (dictate) left.push(dictate);
 		if (model) left.push(model);
 		if (git) left.push(git);
 		if (pr) left.push(pr);
