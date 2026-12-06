@@ -262,15 +262,17 @@ export class LiveCommandController {
 	#mountVisualizer(visualizer: LiveCallModel): void {
 		this.#visualizer = visualizer;
 		const stopKeys = this.#ctx.keybindings.keysFor("app.live.toggle").map(canonicalKeyId);
-		this.#visualizerHandle = this.#ctx.showEditorAreaDialog(() =>
-			LiveVisualizer({
-				model: visualizer,
-				onStop: () => {
-					void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
-				},
-				onToggleMute: () => this.#session?.toggleMute(),
-				stopKeys,
-			}),
+		this.#visualizerHandle = this.#ctx.showEditorAreaDialog(
+			() =>
+				LiveVisualizer({
+					model: visualizer,
+					onStop: () => {
+						void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
+					},
+					onToggleMute: () => this.#session?.toggleMute(),
+					stopKeys,
+				}),
+			{ pinInGrimoire: true },
 		);
 		this.#resumeVocalizer = vocalizer.suspend();
 		this.#exitLiveCall = enterLiveCall();

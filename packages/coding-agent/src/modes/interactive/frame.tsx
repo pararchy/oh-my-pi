@@ -146,6 +146,8 @@ export class AppFrame {
 	welcomeBlock: TranscriptBlock | undefined;
 	/** A dialog shown in the composer's place (extension prompts, approvals); the composer while undefined. */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
+	/** A composer-replacing dialog rendered in the fixed header instead. */
+	readonly #headerEditorArea: Signal<UiNode | undefined> = signal(undefined);
 	readonly #statusLine: Signal<StatusLineView | undefined> = signal(undefined);
 	#barRoutes: ReadonlyMap<string, (value?: string) => void> | undefined;
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
@@ -261,9 +263,13 @@ export class AppFrame {
 			...(this.#grimoire
 				? {
 						fullscreenHeader: () => (
-							<GrimoireBanner statusLine={this.#statusLine}>
-								<HookWidgets model={this.hud.widgets} placement="aboveEditor" filter={isSpiritBanner} />
-							</GrimoireBanner>
+							<col role="omp.grimoire.header">
+								<GrimoireBanner statusLine={this.#statusLine}>
+									<HookWidgets model={this.hud.widgets} placement="aboveEditor" filter={isSpiritBanner} />
+								</GrimoireBanner>
+								<col key="voice">{() => this.#headerEditorArea() ?? this.#dictationControl()}</col>
+								<ComposerChips composer={this.composer} />
+							</col>
 						),
 					}
 				: {}),
@@ -283,6 +289,10 @@ export class AppFrame {
 	/** Para's top layout opts in to fullscreen; ordinary sessions follow their setting. */
 	setScreen(screen: ScreenMode): void {
 		this.screen.set(this.#grimoire ? "fullscreen" : screen);
+	}
+
+	dialogArea(pinInGrimoire?: boolean): Signal<UiNode | undefined> {
+		return pinInGrimoire && this.#grimoire ? this.#headerEditorArea : this.editorArea;
 	}
 
 	/** The composer shape (`composer.shape`, or an extension's). */
@@ -344,7 +354,7 @@ export class AppFrame {
 		);
 		this.composer.setSlots({
 			context: facts.context,
-			chips: (
+			chips: this.#grimoire ? undefined : (
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
@@ -424,53 +434,52 @@ export class AppFrame {
 			},
 			extras: facts.extras,
 			usage: facts.usage,
-			dictation: () => {
-				const state = this.dictation();
-				if (state === undefined) return undefined;
-				const busy = state === "starting" || state === "transcribing";
-				return (
-					<row
-						key="dictation"
-						role="omp.composer.dictation"
-						align="center"
-						gap="xs"
-						tone={state === "recording" ? "error" : busy ? "pending" : undefined}
-						title={DICTATION_TITLES[state]}
-						// A start stays cancellable: the model can take a while to load on first use.
-						actions={state === "transcribing" ? undefined : click("dictation.toggle")}
-					>
-						{busy ? (
-							<spinner
-								key="pending"
-								style="orbit"
-								label={state === "starting" ? "Starting…" : "Transcribing…"}
-							/>
-						) : (
-							[
-								<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
-								state === "recording" &&
-									(nativeRendering() ? (
-										// Natively the voice as a wave and the time recorded say "recording".
-										[
-											<meter
-												key="wave"
-												role="omp.composer.dictation.wave"
-												value={() => this.dictationLevel()}
-												style="wave"
-												size="sm"
-												tone="error"
-											/>,
-											<elapsed key="time" age={0} format="clock" />,
-										]
-									) : (
-										<text key="label" text="Recording · Stop" wrap="none" />
-									)),
-							]
-						)}
-					</row>
-				);
-			},
+			dictation: this.#grimoire ? undefined : () => this.#dictationControl(),
 		});
+	}
+
+	#dictationControl(): JSXNode {
+		const state = this.dictation();
+		if (state === undefined) return undefined;
+		const busy = state === "starting" || state === "transcribing";
+		const toggle = state !== "transcribing" && this.#barRoutes?.has("dictation.toggle");
+		return (
+			<row
+				key="dictation"
+				role="omp.composer.dictation"
+				align="center"
+				gap="xs"
+				tone={state === "recording" ? "error" : busy ? "pending" : undefined}
+				title={DICTATION_TITLES[state]}
+				actions={toggle ? { click: "dictation.toggle" } : undefined}
+				onAction={this.#grimoire ? () => this.#barRoutes?.get("dictation.toggle")?.() : undefined}
+			>
+				{busy ? (
+					<spinner key="pending" style="orbit" label={state === "starting" ? "Starting…" : "Transcribing…"} />
+				) : (
+					[
+						<icon key="icon" name={state === "recording" ? "stop" : "mic"} />,
+						state === "recording" &&
+							(nativeRendering() ? (
+								[
+									<meter
+										key="wave"
+										role="omp.composer.dictation.wave"
+										value={this.dictationLevel}
+										style="wave"
+										size="sm"
+										tone="error"
+									/>,
+									<elapsed key="time" age={0} format="clock" />,
+								]
+							) : (
+								<text key="label" text="Recording · Stop" wrap="none" />
+							)),
+						this.#grimoire && state === "idle" && <text key="label" text="Dictate" wrap="none" />,
+					]
+				)}
+			</row>
+		);
 	}
 
 	readonly #statusPanel = signal<JSXNode>(undefined);
@@ -579,7 +588,7 @@ export class AppFrame {
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
 		dock
 			.slot("attachments")
-			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
+			.set(() => (this.#grimoire || this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
 		dock
 			.slot("editorGap")
 			.set(() => (
@@ -598,7 +607,7 @@ export class AppFrame {
 			<col key="composer">
 				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
 				{dock.slot("approval").view}
-				{() => this.editorArea() ?? this.composer.node}
+				{() => this.editorArea() ?? (this.#headerEditorArea() ? undefined : this.composer.node)}
 				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
 				{() => (this.shell.native() ? undefined : this.#statusPanel())}
 			</col>

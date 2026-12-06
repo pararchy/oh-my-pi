@@ -1582,8 +1582,8 @@ export class TermBackend {
 		}
 		const header = this.#options.fullscreenHeader?.();
 		const headerBudget = Math.min(Math.floor(height / 2), height - dockRows - 1);
-		const top = header && headerBudget > 0 ? this.#paint(header, screenWidth, headerBudget).rows : undefined;
-		const headerRows = Math.min(top?.length ?? 0, Math.max(0, headerBudget));
+		const top = header && headerBudget > 0 ? this.#paint(header, screenWidth, headerBudget) : undefined;
+		const headerRows = Math.min(top?.rows.length ?? 0, Math.max(0, headerBudget));
 		const room = Math.max(0, height - dockRows - headerRows);
 		const main = this.#surface.main();
 		const lane = screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
@@ -1669,7 +1669,14 @@ export class TermBackend {
 			this.#options.theme(),
 		);
 		const rows = window;
-		if (top && headerRows > 0) rows.unshift(...(top.length === headerRows ? top : top.slice(0, headerRows)));
+		if (top && headerRows > 0) {
+			rows.unshift(...(top.rows.length === headerRows ? top.rows : top.rows.slice(0, headerRows)));
+			if (!search) {
+				for (const hit of top.hits ?? []) {
+					if (hit.row >= 0 && hit.row + hit.height <= headerRows) hits.push({ hit, top: 0, left: 0 });
+				}
+			}
+		}
 		if (search) {
 			const bar = search.bar(this.#driver.columns, room);
 			rows.push(bar.text);
@@ -1695,7 +1702,11 @@ export class TermBackend {
 	}
 
 	#regions(): UiNode[] {
-		return [...this.#surface.layer(), ...this.#surface.dock(), ...this.#surface.main()];
+		const roots = [...this.#surface.layer()];
+		const header = this.#options.screen?.() === "fullscreen" ? this.#options.fullscreenHeader?.() : undefined;
+		if (header) roots.push(header);
+		roots.push(...this.#surface.dock(), ...this.#surface.main());
+		return roots;
 	}
 
 	#widgetContext(path: readonly UiNode[]): WidgetContext {

@@ -274,6 +274,7 @@ import type {
 	CompactionQueuedMessage,
 	ComposerOwner,
 	CwdChangeOptions,
+	EditorAreaDialogOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -454,7 +455,6 @@ import {
 	type InputInterceptor,
 	mountNode,
 	type OverlayHandle,
-	type OverlayOptions,
 	type Shell,
 	type TranscriptBlock,
 	within,
@@ -6468,10 +6468,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
-	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
+	showEditorAreaDialog(factory: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
 		const view = mountNode(factory, "An editor-area dialog");
-		const frame = this.#frame;
+		const area = this.#frame.dialogArea(options?.pinInGrimoire);
 		let closed = false;
 		const handle: OverlayHandle = {
 			node: view.node,
@@ -6484,8 +6484,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.#editorAreaDialog === handle) this.#editorAreaDialog = undefined;
 				const focused = this.shell.focused();
 				const held = focused !== null && (focused === view.node || within(focused, view.node));
-				if (frame.editorArea.peek() === view.node) {
-					frame.editorArea.set(undefined);
+				if (area.peek() === view.node) {
+					area.set(undefined);
 					this.shell.setHome(this.composer.field);
 				}
 				view.dispose();
@@ -6494,7 +6494,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		};
 		this.#editorAreaDialog = handle;
-		frame.editorArea.set(view.node);
+		area.set(view.node);
 		this.shell.setHome(view.node);
 		const focus = options?.focus ?? true;
 		if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));

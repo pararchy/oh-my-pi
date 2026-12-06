@@ -35,6 +35,10 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const theme = cx.theme;
 	const facts = (node.props() as { term?: LiveCardTerm }).term;
 	const phase = (facts?.phase ?? "connecting") as LivePhase;
+	if (cx.height !== undefined && cx.height < SPECTRUM_ROWS + 3) {
+		const hint = `${PHASE_ICONS[phase]} ${phase} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end`;
+		return { rows: [theme.fg(PHASE_COLORS[phase], truncate(hint, cx.width))] };
+	}
 	const frame = facts?.frame ?? 0;
 	const width = Math.max(2, cx.width);
 	const round = width >= 4;

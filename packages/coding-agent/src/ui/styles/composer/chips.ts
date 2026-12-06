@@ -100,6 +100,13 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 function paintChips(node: UiNode, cx: PaintContext): Block {
 	const cards = node.children();
 	if (cards.length === 0) return EMPTY_BLOCK;
+	if (cx.height !== undefined && cx.height < INNER_ROWS + 2) {
+		const labels = cards.map(card => {
+			const props = card.props() as { head?: TspText };
+			return plain(props.head);
+		});
+		return { rows: [cx.theme.fg("muted", truncate(`Attachments: ${labels.join(" · ")}`, cx.width))] };
+	}
 	const rows = Array.from({ length: INNER_ROWS + 2 }, () => "");
 	let x = 0;
 	for (const card of cards) {

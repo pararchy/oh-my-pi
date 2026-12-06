@@ -1,6 +1,7 @@
 /** Keep the portrait centered and the left facts contiguous at every width. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 const PORTRAIT_WIDTH = 48;
@@ -60,3 +61,17 @@ function paintGrimoireBanner(node: UiNode, cx: PaintContext): Block {
 }
 
 defineRolePainter("col", "omp.grimoire.banner", paintGrimoireBanner);
+
+defineRolePainter("col", "omp.grimoire.header", (node, cx): Block => {
+	const [banner, voiceSlot, attachments] = node.children();
+	if (!banner) return EMPTY_BLOCK;
+	// Reserve path, profile, and /live; shrink the portrait before hiding active controls.
+	const budget = cx.height ?? Infinity;
+	const media = Math.max(0, budget - 3);
+	const voice = voiceSlot?.children()[0];
+	const voiceBudget = media - (attachments?.children().length ? 1 : 0);
+	const controls = voice && voiceBudget > 0 ? cx.paint(voice, cx.width, voiceBudget) : EMPTY_BLOCK;
+	const attachmentBudget = media - controls.rows.length;
+	const chips = attachments && attachmentBudget > 0 ? cx.paint(attachments, cx.width, attachmentBudget) : EMPTY_BLOCK;
+	return stack([cx.paint(banner, cx.width, budget - controls.rows.length - chips.rows.length), controls, chips], 0);
+});

@@ -98,6 +98,11 @@ import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
 
+export interface EditorAreaDialogOptions extends OverlayOptions {
+	/** Put the focused dialog in the header when the Grimoire layout is active. */
+	readonly pinInGrimoire?: boolean;
+}
+
 export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
@@ -505,7 +510,7 @@ export interface InteractiveModeContext {
 	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
-	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
+	showEditorAreaDialog(factory: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
