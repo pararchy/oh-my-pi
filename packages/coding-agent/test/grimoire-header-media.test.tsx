@@ -26,16 +26,14 @@ test("Grimoire pins draft media and live controls through scroll, resize and cal
 		await mode.init({ suppressWelcomeIntro: true });
 		mode.setHookStatus("para-launch-profile", "Housekeeping");
 		await term.waitFor(rows => rowOf(rows, "Housekeeping") >= 0);
-		const checkVoiceHint = (rows: readonly string[]) => {
+		const checkBanner = (rows: readonly string[]) => {
 			const profile = rowOf(rows, "Housekeeping");
-			const shortcut = rowOf(rows, "/live");
 			expect(profile).toBeGreaterThan(0);
-			expect(shortcut).toBe(profile + 1);
-			expect(rows[shortcut]).toMatch(/^\/live · /);
+			expect(rowOf(rows, "/live")).toBe(-1);
 		};
-		checkVoiceHint(term.screen());
+		checkBanner(term.screen());
 		mode.setHookStatus("dictate", "● ▁▃ listening…");
-		await term.waitFor(rows => rowOf(rows, "listening…") === rowOf(rows, "/live") + 1);
+		await term.waitFor(rows => rowOf(rows, "listening…") === rowOf(rows, "Housekeeping") + 1);
 		mode.setHookStatus("dictate", undefined);
 
 		for (let i = 0; i < 48; i++) term.frame.shell.transcript.append(() => <text text={`chat message ${i}`} />);
@@ -50,7 +48,7 @@ test("Grimoire pins draft media and live controls through scroll, resize and cal
 			const preview = rowOf(rows, "#1");
 			const chat = rowOf(rows, "chat message");
 			const draft = rowOf(rows, "draft kept after call");
-			expect(preview).toBeGreaterThan(rowOf(rows, "/live"));
+			expect(preview).toBeGreaterThan(rowOf(rows, "Housekeeping"));
 			expect(preview).toBeLessThan(chat);
 			expect(chat).toBeLessThan(draft);
 			expect(rowOf(rows, "#2")).toBe(preview);
@@ -61,7 +59,7 @@ test("Grimoire pins draft media and live controls through scroll, resize and cal
 		await term.waitFor(rows => rowOf(rows, "draft kept after call") >= 0 && rowOf(rows, "#2") >= 0);
 		term.press("pageup");
 		await term.waitFor(rows => rowOf(rows, "chat message 47") === -1 && rowOf(rows, "draft kept after call") >= 0);
-		checkVoiceHint(term.screen());
+		checkBanner(term.screen());
 		checkPreview(term.screen());
 
 		vi.spyOn(LocalLiveSessionController.prototype, "start").mockResolvedValue();

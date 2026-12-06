@@ -65,7 +65,7 @@ defineRolePainter("col", "omp.grimoire.banner", paintGrimoireBanner);
 defineRolePainter("col", "omp.grimoire.header", (node, cx): Block => {
 	const [banner, voiceSlot, attachments] = node.children();
 	if (!banner) return EMPTY_BLOCK;
-	// Reserve path, profile, and /live; shrink the portrait before hiding active controls.
+	// Reserve path, profile, and dictate; shrink the portrait before hiding active controls.
 	const budget = cx.height ?? Infinity;
 	const media = Math.max(0, budget - 3);
 	const voice = voiceSlot?.children()[0];
